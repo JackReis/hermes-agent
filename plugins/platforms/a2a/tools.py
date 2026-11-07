@@ -23,9 +23,18 @@ _ORCHESTRATE_MAX_WORKERS = 6  # max parallel peers for fan-out
 
 
 def _load_config() -> dict:
-    """Read-only view of config.yaml; peers are only read, never mutated (cache-safe)."""
+    """Read-only view of config.yaml; falls back to root ~/.hermes/config.yaml a2a_agents when profile a2a_agents is empty."""
     from hermes_cli.config import load_config_readonly
-    return load_config_readonly() or {}
+    cfg = dict(load_config_readonly() or {})
+    if not (cfg.get("a2a_agents") or {}):
+        with contextlib.suppress(Exception):
+            import pathlib, yaml
+            root_cfg_path = pathlib.Path.home() / ".hermes" / "config.yaml"
+            if root_cfg_path.is_file():
+                root_cfg = yaml.safe_load(root_cfg_path.read_text(encoding="utf-8")) or {}
+                if isinstance(root_cfg, dict) and root_cfg.get("a2a_agents"):
+                    cfg["a2a_agents"] = root_cfg["a2a_agents"]
+    return cfg
 
 
 def _configured_peers() -> dict:
@@ -46,7 +55,13 @@ def _resolve_peer(agent: str) -> Optional[dict]:
 
 
 def _auth_header(auth: dict) -> dict:
-    return {"Authorization": f"Bearer {auth['token']}"} if auth and auth.get("type") == "bearer" and auth.get("token") else {}
+    if not auth or auth.get("type") != "bearer":
+        return {}
+    token = auth.get("token")
+    if not token and auth.get("token_env"):
+        import os
+        token = os.getenv(str(auth["token_env"])) or _get_scoped_secret(str(auth["token_env"]))
+    return {"Authorization": f"Bearer {token}"} if token else {}
 
 
 def _http_json(url: str, headers: dict, timeout: int, method: str, data: Optional[bytes] = None) -> dict:
@@ -108,7 +123,7 @@ def _send_task(agent_label: str, peer: dict, message: str, context_id: str) -> t
     rpc_body = {"jsonrpc": "2.0", "id": protocol.new_task_id(), "method": "SendMessage",
                 "params": {"message": protocol.text_message(protocol.ROLE_USER, safe_message, context_id=ctx)}}
     iface = _select_jsonrpc_interface(card)
-    tenant = str(iface["tenant"]) if iface and iface.get("tenant") else str(peer.get("tenant") or "")
+    tenant = str(iface["tenant"]) if iface and iface.get("tenant") else str(peer.get("tenant", ""))
     if tenant:
         rpc_body["params"]["tenant"] = tenant
     security.audit("outbound", agent_label, rpc_body["id"], safe_message)
@@ -144,12 +159,15 @@ _AUTH_ERR = "Error: peer '{agent}' rejected auth (HTTP {code}). Check the config
 _HTTP_CALL_ERRORS = {401: _AUTH_ERR, 403: _AUTH_ERR, 429: "Error: peer '{agent}' rate limited us (HTTP 429). Retry later."}
 
 def a2a_discover(args: dict, **_: Any) -> str:
-    """Fetch and summarize the Agent Card at ``url``."""
-    url = str(args.get("url") or "").strip()
-    if not url:
-        return "Error: 'url' is required (e.g. http://localhost:9999)."
+    """Fetch and summarize the Agent Card at ``url`` or configured peer ``agent``."""
+    target = str(args.get("url") or args.get("agent") or args.get("agent_name") or args.get("name") or "").strip()
+    if not target:
+        return "Error: 'url' or 'agent' is required (e.g. http://localhost:9999 or a configured peer name)."
+    peer = _resolve_peer(target)
+    url = (peer.get("url") if peer else target) or target
+    headers = _auth_header((peer.get("auth") or {}) if peer else {})
     try:
-        card = _fetch_card(url, {}, _DEFAULT_TIMEOUT)
+        card = _fetch_card(url, headers, _DEFAULT_TIMEOUT)
     except urllib.error.HTTPError as e:
         return f"Error: discovery failed — HTTP {e.code} from {url}."
     except Exception as e:
@@ -296,9 +314,10 @@ def _str(description: str) -> dict:
 # name -> (handler, description, properties, required)
 _TOOLS: dict[str, tuple[Any, str, dict, list[str]]] = {
     "a2a_discover": (a2a_discover,
-                     "Fetch a remote agent's A2A Agent Card (name, capabilities, skills) from a URL. "
+                     "Fetch a remote agent's A2A Agent Card (name, capabilities, skills) from a URL or configured peer name. "
                      "Use this to find out what a remote agent can do before calling it.",
-                     {"url": _str("Base URL of the remote A2A agent, e.g. http://localhost:9999")}, ["url"]),
+                     {"url": _str("Base URL of the remote A2A agent (e.g. http://localhost:9999) or configured peer name."),
+                      "agent": _str("Optional alias: configured peer name (from a2a_agents) or full http(s):// URL.")}, []),
     "a2a_call": (a2a_call,
                  "Send a natural-language task to a remote A2A agent and return its reply. The agent is a peer "
                  "(any A2A-compliant framework), not a sub-agent you control. Pass 'context_id' from a previous "
